@@ -114,7 +114,10 @@ export async function resolveLiveStream(channel = CONFIG.channels[0]) {
   const data = extractJson(html, "ytInitialData");
   if (!data) throw new Error("Die YouTube-Seite konnte nicht gelesen werden. Bitte später erneut prüfen.");
   const metadata = data.metadata?.channelMetadataRenderer;
+  // A direct /channel/ link already identifies its owner before any redirects.
+  const linkedId = /^\/channel\/([^/]+)\//.exec(new URL(channel.youtubeStreams).pathname)?.[1];
   if (!/^UC[A-Za-z0-9_-]{22}$/.test(metadata?.externalId || "") ||
+      (linkedId && linkedId !== metadata.externalId) ||
       (channel.channelId && channel.channelId !== metadata.externalId)) {
     throw new Error("Der YouTube-Kanal konnte nicht sicher bestätigt werden.");
   }

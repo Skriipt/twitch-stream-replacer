@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isVersionIncrement, nextVersion, parseVersion, releaseNotes } from "../../scripts/version.mjs";
+import { isVersionIncrement, nextVersion, parseVersion, python, releaseNotes } from "../../scripts/version.mjs";
 
 const script = fileURLToPath(new URL("../../scripts/version.mjs", import.meta.url));
 
@@ -67,8 +67,8 @@ test("CLI blocks forgotten bumps, syncs all versions, and packages only tracked 
     writeJson("package.json", { version: "0.3.1" });
     assert.notEqual(run("check", "--base", "missing-ref").status, 0);
     writeFileSync(join(cwd, "extension/private-untracked.txt"), "Excluded\n");
-    execFileSync("python3", ["scripts/package-extension.py"], { cwd });
-    execFileSync("python3", ["-c", `
+    assert.equal(run("package").status, 0);
+    execFileSync(python, ["-c", `
 import hashlib, json, pathlib, zipfile
 archive = pathlib.Path('dist/stream-bridge-0.3.1.zip')
 with zipfile.ZipFile(archive) as z:
@@ -77,7 +77,7 @@ with zipfile.ZipFile(archive) as z:
 assert archive.with_suffix('.zip.sha256').read_text().split()[0] == hashlib.sha256(archive.read_bytes()).hexdigest()
 `], { cwd });
     const first = readFileSync(join(cwd, "dist/stream-bridge-0.3.1.zip"));
-    execFileSync("python3", ["scripts/package-extension.py"], { cwd });
+    assert.equal(run("package").status, 0);
     assert.deepEqual(readFileSync(join(cwd, "dist/stream-bridge-0.3.1.zip")), first);
   } finally {
     rmSync(cwd, { recursive: true, force: true });

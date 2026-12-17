@@ -26,6 +26,7 @@
   let stream = null;
   let generation = 0;
   let route = "";
+  let pageHidden = false;
   let scheduled = false;
   let firstCheck = false;
   let checkedLinks = "";
@@ -52,7 +53,7 @@
   const nativeMedia = new Set();
 
   function isChannel() {
-    return Boolean(CONFIG.channelForUrl(location.href));
+    return !pageHidden && channel && CONFIG.channelForUrl(location.href)?.twitchLogin === channel.twitchLogin;
   }
 
   function extensionRuntime() {
@@ -271,6 +272,7 @@
     clearTimeout(subscriptionRetryTimer);
     subscriptionRetryTimer = 0;
     subscriptionRetries = 0;
+    clearTimeout(pointerTimer);
     marks = {};
     root?.remove();
     root = null;
@@ -282,7 +284,18 @@
   }
 
   function youtubeLinks() {
-    return globalThis.StreamBridgeDiscovery.collect(document, channel);
+    return channel.channelId ? [] : globalThis.StreamBridgeDiscovery.collect(document, channel);
+  }
+
+  function profileChanged(links = youtubeLinks()) {
+    return checkedLinks !== JSON.stringify(links);
+  }
+
+  function clearStream() {
+    stream = null;
+    const direct = shadow.getElementById("direct");
+    if (channel.youtubeStreams) direct.href = channel.youtubeStreams;
+    else direct.removeAttribute("href");
   }
 
   function showResult(result) {
@@ -309,12 +322,9 @@
     if (checking || active || switching || !shadow) return;
     const token = generation;
     checking = true;
-    stream = null;
+    clearStream();
     const links = youtubeLinks();
     checkedLinks = JSON.stringify(links);
-    const direct = shadow.getElementById("direct");
-    direct.removeAttribute("href");
-    if (channel.youtubeStreams) direct.href = channel.youtubeStreams;
     status(`Suche den aktuellen ${channel.displayName}-Livestream …`);
     syncButtons();
     // Start the YouTube lookup while the subscription state is still loading;
@@ -332,14 +342,14 @@
       }
       const result = await (lookup ?? send("LOOKUP", { force, youtubeLinks: links }));
       if (token !== generation || !isChannel()) return;
-      if (checkedLinks !== JSON.stringify(youtubeLinks())) return;
+      if (profileChanged()) return;
       showResult(result);
     } catch (error) {
       if (token === generation) status(error.message);
     } finally {
       if (token === generation) {
         checking = false; syncButtons();
-        if (checkedLinks !== JSON.stringify(youtubeLinks())) schedule();
+        if (profileChanged()) schedule();
         else maybeAutoSwitch();
       }
     }
@@ -366,20 +376,12 @@
       // Only an automatic switch right after the lookup that found the stream
       // reuses that result; a click or an older result is verified again.
       const links = youtubeLinks();
-      const recent = automatic && stream.checkedAt > Date.now() - RECENT_LOOKUP_MS && JSON.stringify(links) === checkedLinks;
+      if (profileChanged(links)) return;
+      const recent = automatic && stream?.checkedAt > Date.now() - RECENT_LOOKUP_MS;
+      clearStream();
       const selected = await send("LOOKUP", { force: !recent, youtubeLinks: links });
-      if (token !== generation || !isChannel()) return;
-      if (JSON.stringify(links) !== JSON.stringify(youtubeLinks())) {
-        stream = null;
-        shadow.getElementById("direct").removeAttribute("href");
-        status("Die YouTube-Profillinks haben sich geändert. Bitte erneut prüfen.");
-        return;
-      }
-      if (automatic && (!autoSwitch || selected.autoSwitchSuppressed)) {
-        showResult(selected);
-        return;
-      }
-      if (selected.state !== "live") {
+      if (token !== generation || !isChannel() || profileChanged()) return;
+      if (selected.state !== "live" || (automatic && (!autoSwitch || selected.autoSwitchSuppressed))) {
         showResult(selected);
         return;
       }
@@ -395,9 +397,11 @@
         showResult(selected);
         return;
       }
-      if (automatic && !autoSwitch) {
+      // The profile can change while the worker checks the subscription and
+      // installs the tab rule. Release that rule before checking new links.
+      if (profileChanged() || (automatic && !autoSwitch)) {
         await send("RESUME");
-        if (token === generation) showResult(selected);
+        if (token === generation && !profileChanged()) showResult(selected);
         return;
       }
       // A periodic check can finish while the background guard is running.
@@ -435,16 +439,22 @@
       status("YouTube wird geladen. Premium hängt von deiner YouTube-Anmeldung und den Cookie-Einstellungen ab.");
     } catch (error) {
       if (token === generation) {
+        // A failed lookup or suspension did not touch native playback. Keep
+        // tracking detached media so a later retry can still silence it.
+        if (active) restoreNativeVideos();
         active = false;
         setActiveLayout(false);
-        restoreNativeVideos();
         void send("RESUME").catch(() => {});
         status(error.message);
       }
     } finally {
       if (token === generation) {
-        switching = false; syncButtons();
-        if (!active && checkedLinks !== JSON.stringify(youtubeLinks())) schedule();
+        switching = false;
+        if (!active && profileChanged()) {
+          clearStream();
+          schedule();
+        }
+        syncButtons();
       }
     }
   }
@@ -639,7 +649,7 @@
     if (!isChannel()) { if (root) teardown(); return; }
     if (root?.isConnected && mount?.isConnected) {
       stopNativeVideos();
-      if (!checking && !active && !switching && checkedLinks !== JSON.stringify(youtubeLinks())) void check(false);
+      if (!checking && !active && !switching && profileChanged()) void check(false);
       return;
     }
     const player = document.querySelector(PLAYER_SELECTOR);
@@ -703,7 +713,7 @@
   observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["href"] });
   function guardNativeAudio(event) {
     const media = event.target;
-    if (!(media instanceof HTMLMediaElement) ||
+    if (pageHidden || !channel || !(media instanceof HTMLMediaElement) ||
         !(nativeMedia.has(media) || media.closest(`${PLAYER_SELECTOR}, ${PREVIEW_SELECTOR}`))) return;
     trackNativeMedia(media);
     if (active) silence(media);
@@ -738,8 +748,17 @@
     // Continue mounting the UI so the initial check can show reload guidance.
   }
   window.addEventListener("popstate", routeChanged);
-  window.addEventListener("pagehide", teardown);
-  window.addEventListener("pageshow", schedule);
+  window.addEventListener("pagehide", () => {
+    // Removing our own panel triggers the observer. Keep the document dormant
+    // until pageshow, including any reconciliation that was already queued.
+    pageHidden = true;
+    teardown();
+  });
+  window.addEventListener("pageshow", () => {
+    pageHidden = false;
+    routeChanged();
+    schedule();
+  });
   // Subscribe before reading so a popup change cannot be overwritten by an
   // older initial read. Failure leaves the manual controls available.
   try {

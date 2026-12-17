@@ -89,11 +89,17 @@ test("one live among multiple checked channels is found; aliases are deduplicate
   serve({ ...liveRoutes(), [secondUrl]: pageJson("ytInitialData", listing()) });
   assert.equal((await discoverLiveStream(creator, [profileUrl, secondUrl])).state, "live");
 });
-test("rejects watch-page substitutions and configured-channel identity changes", async () => {
+test("rejects watch-page substitutions and changes to configured or explicitly linked channel IDs", async () => {
   serve({ ...liveRoutes(), [`https://www.youtube.com/watch?v=${VIDEO}`]: pageJson("ytInitialPlayerResponse", player(CHANNEL, SECOND_VIDEO)) });
   await assert.rejects(discoverLiveStream(creator, [profileUrl]), /anderen Stream/);
   serve(liveRoutes());
   await assert.rejects(discoverLiveStream({ ...creator, channelId: SECOND_CHANNEL, youtubeStreams: profileUrl }), /bestätigt/);
+  const explicit = `https://www.youtube.com/channel/${SECOND_CHANNEL}/streams`;
+  const calls = serve(liveRoutes(explicit));
+  await assert.rejects(discoverLiveStream(creator, [explicit]), /bestätigt/);
+  assert.equal(calls.length, 1, "do not fetch a different channel's watch page");
+  serve(liveRoutes(explicit, SECOND_CHANNEL));
+  assert.equal((await discoverLiveStream(creator, [explicit])).channelId, SECOND_CHANNEL);
 });
 test("does not silently pick a stream when another linked channel fails", async () => {
   serve({ ...liveRoutes(), "https://www.youtube.com/@broken/streams": "<html>consent</html>" });

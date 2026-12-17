@@ -78,9 +78,11 @@ No cookie permission, no credentials, no backend, no telemetry. The embedded pla
 
 Plain JavaScript and HTML with no runtime dependencies. Only `extension/` is loaded by the browser; reload it on the extensions page and refresh Twitch after editing.
 
+The test suite and release packager use Git, Node.js (24 in CI), and Python 3 (`python` on Windows, `python3` elsewhere).
+
 ```sh
 npm ci
-npx playwright install chromium   # Node.js 24 is used in CI
+npx playwright install chromium
 npm test                          # unit tests + headless Chromium tests
 ```
 
