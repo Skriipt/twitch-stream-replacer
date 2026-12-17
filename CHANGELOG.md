@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.3.3
+
+### Fixed
+
+- Cancel a pending switch and release Twitch's network rule if the creator's YouTube links change. Reject streams that do not match an explicitly linked channel ID.
+- Discard stale live results when a recheck fails. Keep detached Twitch audio under control when switching again.
+- Remember “Back to Twitch” for each channel in the same tab until automatic switching is re-enabled or the tab closes.
+- Keep the panel and subscription checks stopped between page hide and restore.
+- Use the standard Python command on Windows for release packaging and its tests.
+
 ## 0.3.2
 
 ### Fixed

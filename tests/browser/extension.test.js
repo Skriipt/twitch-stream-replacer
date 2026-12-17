@@ -54,16 +54,20 @@ function fixture(login) {
     <header class="home-header-sticky"><a href="/${login}"><h1>${login}</h1></a><a data-a-target="channel-home-tab-About" href="/${login}/about">Info</a></header>
     <section class="about-section"><div data-a-target="about-panel"><h3>Über ${login}</h3><div id="socials"></div></div></section>${subscriptionScript(login)}</html>`;
 }
-async function mockYouTube(routes) {
-  await worker.evaluate((routes) => {
+async function mockYouTube(routes, delayUrl) {
+  await worker.evaluate(({ routes, delayUrl }) => {
     globalThis.testRequests = [];
     globalThis.fetch = async (url, options) => {
       globalThis.testRequests.push({ url, credentials: options.credentials });
+      if (url === delayUrl) {
+        delayUrl = null;
+        await new Promise((resolve) => { globalThis.releaseLookup = resolve; });
+      }
       const response = new Response(routes[url] || "not found", { status: routes[url] ? 200 : 404 });
       Object.defineProperty(response, "url", { value: url });
       return response;
     };
-  }, routes);
+  }, { routes, delayUrl });
 }
 function routes(channel = CHANNEL, video = VIDEO, url = profileUrl) {
   return { [url]: pageJson("ytInitialData", listing(channel, [video])),
@@ -340,6 +344,7 @@ test("bridge menu leaves native YouTube corner controls clickable at normal and 
     await addLinks(page);
     await page.locator(`${root} #watch`).click();
     const frame = page.frameLocator(`${root} iframe`);
+    await expect(page.locator(`${root} #menu`)).toBeVisible();
     for (const [width, height] of [[960, 540], [400, 225], [320, 180]]) {
       await page.locator(".channel-root__player").evaluate((element, [width, height]) => {
         element.style.width = `${width}px`; element.style.height = `${height}px`;
@@ -438,10 +443,11 @@ test("wheel changes survive player reconciliation and keep native mute and volum
     const video = frame.locator("video");
     const mute = frame.getByRole("button", { name: "Mute", exact: true });
     const volume = frame.getByRole("slider", { name: "Volume", exact: true });
-    // The controls exist before the fixture binds their handlers. Its initial
-    // media volume is set last, so wait for initialization before the click.
+    // Wait for the fixture to bind its controls. Keyboard activation runs the
+    // same button handler without aiming at a newly mounted cross-origin frame.
     await expect(video).toHaveJSProperty("volume", 0.5);
-    await mute.click();
+    await mute.press("Space");
+    await expect(mute).toHaveAttribute("aria-pressed", "true");
     await expect(video).toHaveJSProperty("muted", true);
     await video.hover();
     await page.mouse.wheel(0, -120);
@@ -582,14 +588,7 @@ test("ambiguous streams and an ended stream never suspend Twitch", async () => {
 
 test("profile changes during an in-flight lookup discard the old result and check the new link", async () => {
   const nextUrl = "https://www.youtube.com/@changed/streams";
-  await mockYouTube({ ...routes(), ...routes(SECOND_CHANNEL, SECOND_VIDEO, nextUrl) });
-  await worker.evaluate(() => {
-    const fetchFixture = globalThis.fetch;
-    globalThis.fetch = async (...args) => {
-      if (args[0].includes("/@creator/")) await new Promise((resolve) => { globalThis.releaseLookup = resolve; });
-      return fetchFixture(...args);
-    };
-  });
+  await mockYouTube({ ...routes(), ...routes(SECOND_CHANNEL, SECOND_VIDEO, nextUrl) }, profileUrl);
   const page = await open("changingcreator");
   await addLinks(page);
   await expect.poll(() => worker.evaluate(() => Boolean(globalThis.releaseLookup))).toBe(true);
@@ -775,36 +774,22 @@ test("favorites are starred on the channel page, listed in the popup and removab
 
 test("disabling automatic playback during the initial lookup never suspends Twitch", async () => {
   const popup = await openPopup();
-  // An automatic switch reuses that lookup, so there is no second lookup to hold.
-  for (const phase of ["initial"]) {
-    await mockYouTube(routes());
-    await worker.evaluate(() => {
-      const fetchFixture = globalThis.fetch;
-      let calls = 0;
-      globalThis.fetch = async (...args) => {
-        calls += 1;
-        if (calls === 1) {
-          await new Promise((resolve) => { globalThis.releaseAutoLookup = resolve; });
-        }
-        return fetchFixture(...args);
-      };
-    });
-    await setAutomatic(popup, true);
-    const page = await open(`autocancel${phase}`);
-    await addLinks(page);
-    await expect.poll(() => worker.evaluate(() => Boolean(globalThis.releaseAutoLookup))).toBe(true);
-    await setAutomatic(popup, false);
-    await worker.evaluate(() => { globalThis.releaseAutoLookup(); delete globalThis.releaseAutoLookup; });
-    await expect(page.locator(`${root} #watch`)).toBeEnabled();
-    await expect(page.locator(`${root} #status`)).toContainText("Live auf YouTube");
-    await expect(page.locator(`${root} iframe`)).toHaveCount(0);
-    assert.equal((await sessionRules()).length, 0);
-    await close(page);
-  }
+  await mockYouTube(routes(), profileUrl);
+  await setAutomatic(popup, true);
+  const page = await open("autocancelinitial");
+  await addLinks(page);
+  await expect.poll(() => worker.evaluate(() => Boolean(globalThis.releaseLookup))).toBe(true);
+  await setAutomatic(popup, false);
+  await worker.evaluate(() => { globalThis.releaseLookup(); delete globalThis.releaseLookup; });
+  await expect(page.locator(`${root} #watch`)).toBeEnabled();
+  await expect(page.locator(`${root} #status`)).toContainText("Live auf YouTube");
+  await expect(page.locator(`${root} iframe`)).toHaveCount(0);
+  assert.equal((await sessionRules()).length, 0);
+  await close(page);
   await popup.close();
 });
 
-test("disabling automatic playback while a suspension is in flight restores Twitch without opening YouTube", async () => {
+for (const cancel of ["disable automatic playback", "remove profile links"]) test(`cancel an in-flight suspension: ${cancel}`, async () => {
   await mockYouTube(routes());
   const popup = await openPopup();
   await setAutomatic(popup, true);
@@ -817,17 +802,29 @@ test("disabling automatic playback while a suspension is in flight restores Twit
       return updateRules(updates);
     };
   });
-  await addLinks(page);
-  await expect.poll(() => worker.evaluate(() => Boolean(globalThis.releaseAutoRules))).toBe(true);
-  await setAutomatic(popup, false);
-  await worker.evaluate(() => { globalThis.releaseAutoRules(); delete globalThis.releaseAutoRules; });
-  await expect(page.locator(`${root} #watch`)).toBeEnabled();
-  await expect(page.locator(`${root} #status`)).toContainText("Live auf YouTube");
-  await expect(page.locator(`${root} iframe`)).toHaveCount(0);
-  assert.equal((await sessionRules()).length, 0);
-  await worker.evaluate(() => { globalThis.restoreAutoRules(); delete globalThis.restoreAutoRules; });
-  await close(page);
-  await popup.close();
+  try {
+    await addLinks(page);
+    await expect.poll(() => worker.evaluate(() => Boolean(globalThis.releaseAutoRules))).toBe(true);
+    const removed = cancel === "remove profile links";
+    if (removed) await addLinks(page, []);
+    else await setAutomatic(popup, false);
+    await worker.evaluate(() => { globalThis.releaseAutoRules(); delete globalThis.releaseAutoRules; });
+    await expect(page.locator(`${root} #status`)).toContainText(removed ? "Kein YouTube-Kanallink" : "Live auf YouTube");
+    await expect(page.locator(`${root} #watch`)).toBeEnabled({ enabled: !removed });
+    await expect(page.locator(`${root} iframe`)).toHaveCount(0);
+    await expect(page.locator("video").first()).toHaveJSProperty("muted", false);
+    assert.equal((await sessionRules()).length, 0);
+  } finally {
+    await worker.evaluate(() => {
+      globalThis.restoreAutoRules();
+      globalThis.releaseAutoRules?.();
+      delete globalThis.restoreAutoRules;
+      delete globalThis.releaseAutoRules;
+    });
+    await close(page);
+    await setAutomatic(popup, false);
+    await popup.close();
+  }
 });
 
 test("automatic playback preserves the subscription guard and recovers once a nonsubscriber is confirmed", async () => {

@@ -2,6 +2,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
+// Standard Windows installations provide python.exe, while python3.exe
+// may be the Microsoft Store shortcut.
+export const python = process.platform === "win32" ? "python" : "python3";
+
 export function parseVersion(version) {
   if (typeof version !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
     throw new Error(`Expected a numeric major.minor.patch version, got ${version}`);
@@ -61,6 +65,11 @@ function check() {
 
 function main() {
   const [command, ...args] = process.argv.slice(2);
+  if (command === "package" && args.length === 0) {
+    // The packager runs the consistency check before reading tracked files.
+    execFileSync(python, ["scripts/package-extension.py"], { stdio: "inherit" });
+    return;
+  }
   if (command === "bump") {
     if (args.length > 1) throw new Error("Usage: npm run version:bump -- [patch|minor|major]");
     const current = check();
@@ -97,7 +106,7 @@ function main() {
   } else if (command === "notes" && args.length === 0) {
     process.stdout.write(releaseNotes(readFileSync("CHANGELOG.md", "utf8"), version));
   } else {
-    throw new Error("Usage: node scripts/version.mjs check [--base <git-ref>] | bump [patch|minor|major] | notes");
+    throw new Error("Usage: node scripts/version.mjs check [--base <git-ref>] | bump [patch|minor|major] | notes | package");
   }
 }
 

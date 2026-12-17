@@ -63,7 +63,7 @@ async function page(t, initial = "not-subscribed", intercepted, settings) {
   };
 }
 
-test("subscribers keep Twitch playback and never use the YouTube lookup or network blocking", async (t) => {
+test("subscribers keep Twitch playback even if the parallel YouTube lookup finds a stream", async (t) => {
   const p = await page(t, "subscribed");
   assert.equal(p.shadow.getElementById("watch").disabled, true);
   assert.match(p.shadow.getElementById("subscription-status").textContent, /Aktives Kanal-Abo/);
@@ -182,7 +182,24 @@ test("a new subscription immediately before the click prevents replacement", asy
   assert.equal(p.paused, 0);
 });
 
-test("background rejection during the lookup leaves Twitch running", async (t) => {
+test("a failed live recheck clears the old stream without losing track of detached Twitch audio", async (t) => {
+  const p = await page(t);
+  const video = p.window.document.querySelector("video");
+  video.remove();
+  p.intercept((message) => message.type === "LOOKUP" ? { ok: false, error: "offline" } : undefined);
+  await p.click("watch");
+  assert.equal(p.shadow.getElementById("watch").disabled, true);
+  assert.doesNotMatch(p.shadow.getElementById("direct").href, /watch\?v=/);
+  assert.equal(p.calls.some((call) => call.type === "SUSPEND"), false);
+  assert.equal(p.paused, 0);
+  p.intercept();
+  await p.click("check");
+  await p.click("watch");
+  assert.ok(p.shadow.getElementById("youtube"));
+  assert.equal(video.muted, true, "the retry still silences the original player");
+});
+
+test("background rejection during suspension leaves Twitch running", async (t) => {
   const p = await page(t);
   p.intercept((message) => message.type === "SUSPEND" ? { ok: false, error: "Aktives Kanal-Abo erkannt." } : undefined);
   await p.click("watch");
@@ -234,6 +251,24 @@ test("hidden tabs stop subscription polling and leaving supported channels clear
   await p.navigate("/directory");
   assert.equal(p.intervals.size, 0);
   assert.equal(p.shadow, undefined);
+});
+
+test("pagehide leaves the player and polling torn down until pageshow", async (t) => {
+  const p = await page(t);
+  const video = p.window.document.querySelector("video");
+  await p.click("watch");
+  p.window.dispatchEvent(new p.window.PageTransitionEvent("pagehide", { persisted: true }));
+  await flush();
+  assert.equal(p.intervals.size, 0);
+  assert.equal(p.shadow, undefined);
+  assert.equal(video.muted, false);
+  assert.equal(p.calls.at(-1).type, "RESUME");
+  p.state = "subscribed";
+  p.window.dispatchEvent(new p.window.PageTransitionEvent("pageshow", { persisted: true }));
+  await flush();
+  assert.equal(p.intervals.size, 1);
+  assert.equal(p.shadow.getElementById("watch").disabled, true);
+  assert.match(p.shadow.getElementById("subscription-status").textContent, /Aktives Kanal-Abo/);
 });
 
 test("navigation during suspension releases old rules without replacing the next subscriber's stream", async (t) => {

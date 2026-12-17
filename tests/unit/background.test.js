@@ -44,7 +44,8 @@ test("lookup is scoped to current tab login and profile-link set; force refresh 
   };
   const fields = { type: "LOOKUP", twitchLogin: "creator", youtubeLinks: [profileUrl] };
   assert.equal((await app.message({ ...fields, youtubeLinks: [] })).result.state, "unlinked");
-  assert.equal((await app.message(fields)).result.videoId, VIDEO);
+  const replies = await Promise.all([app.message(fields), app.message(fields)]);
+  assert.ok(replies.every((reply) => reply.result.videoId === VIDEO));
   await app.message(fields);
   assert.equal(count, 2);
   await app.message({ ...fields, force: true });
@@ -54,17 +55,18 @@ test("lookup is scoped to current tab login and profile-link set; force refresh 
   assert.match(mismatch.error, /geändert/);
   assert.equal(count, 4);
 });
-test("coalesces simultaneous lookups for the same channel and links", async () => {
+test("a forced refresh supersedes cached live results, even if verification fails", async () => {
   const app = await worker();
-  let count = 0;
-  globalThis.fetch = async (url) => {
-    count += 1;
-    return publicResponse(url, url.includes("/watch?") ? pageJson("ytInitialPlayerResponse", player()) : pageJson("ytInitialData", listing()));
-  };
   const fields = { type: "LOOKUP", twitchLogin: "creator", youtubeLinks: [profileUrl] };
-  const replies = await Promise.all([app.message(fields), app.message(fields)]);
-  assert.ok(replies.every((reply) => reply.result.state === "live"));
-  assert.equal(count, 2);
+  globalThis.fetch = async (url) => publicResponse(url, url.includes("/watch?") ? pageJson("ytInitialPlayerResponse", player()) : pageJson("ytInitialData", listing()));
+  assert.equal((await app.message(fields)).result.state, "live");
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; throw new Error("offline"); };
+  const replies = await Promise.all([app.message({ ...fields, force: true }), app.message(fields)]);
+  assert.equal(requests, 1, "concurrent lookups share the refresh");
+  assert.ok(replies.every((reply) => !reply.ok), "no caller gets the superseded stream");
+  globalThis.fetch = async (url) => publicResponse(url, pageJson("ytInitialData", listing(undefined, [])));
+  assert.equal((await app.message(fields)).result.state, "offline");
 });
 test("ignores foreign senders and iframes", async () => {
   const app = await worker();
@@ -74,7 +76,52 @@ test("ignores foreign senders and iframes", async () => {
     assert.equal(called, false);
   }
 });
-test("serializes per-tab video rules and removes only the relevant tab on resume", async () => {
+test("suspension rechecks the top-level subscription even after a confirmed negative", async () => {
+  const app = await worker();
+  const request = { type: "SUBSCRIPTION", twitchLogin: "creator" };
+  let state = "not-subscribed";
+  let injection;
+  chrome.scripting.executeScript = async (options) => {
+    injection = options;
+    return [{ frameId: 0, result: { state, twitchLogin: options.args[0] } }];
+  };
+  const reply = await app.message(request);
+  assert.equal(reply.result.state, "not-subscribed");
+  assert.equal(typeof reply.result.checkedAt, "number");
+  assert.equal(injection.world, "MAIN");
+  assert.deepEqual(injection.target, { tabId: 1, frameIds: [0] });
+  for (const blocked of ["subscribed", "unknown", undefined, "unexpected"]) {
+    state = blocked;
+    injection = null;
+    assert.equal((await app.message({ ...request, type: "SUSPEND" })).ok, false);
+    assert.ok(injection, "each attempt must read the current player data");
+    assert.equal(app.rules().length, 0, `no rule for ${state}`);
+  }
+});
+
+test("failed, missing or mismatched script results cannot suspend playback", async () => {
+  const app = await worker();
+  for (const inject of [async () => { throw new Error("injection failed"); }, async () => [],
+    async () => [{ frameId: 0, result: { state: "not-subscribed", twitchLogin: "second" } }]]) {
+    chrome.scripting.executeScript = inject;
+    assert.equal((await app.message({ type: "SUBSCRIPTION", twitchLogin: "creator" })).result.state, "unknown");
+    assert.equal((await app.message({ type: "SUSPEND", twitchLogin: "creator" })).ok, false);
+    assert.equal(app.rules().length, 0);
+  }
+});
+
+test("navigation during detection cannot suspend the next channel", async () => {
+  const app = await worker();
+  chrome.scripting.executeScript = async () => {
+    app.tabs.set(1, app.tabs.get(2));
+    return [{ frameId: 0, result: { state: "not-subscribed", twitchLogin: "creator" } }];
+  };
+  const reply = await app.message({ type: "SUSPEND", twitchLogin: "creator" });
+  assert.match(reply.error, /geändert/);
+  assert.equal(app.rules().length, 0);
+});
+
+test("serializes per-tab video rules and resumes only the relevant tab even if detection fails", async () => {
   const app = await worker();
   const replies = await Promise.all([
     app.message({ type: "SUSPEND", twitchLogin: "creator" }),
@@ -83,16 +130,18 @@ test("serializes per-tab video rules and removes only the relevant tab on resume
   assert.ok(replies.every((reply) => reply.ok));
   assert.equal(app.rules().length, 2);
   assert.notEqual(app.rules()[0].id, app.rules()[1].id);
-  await app.message({ type: "RESUME" });
+  chrome.scripting.executeScript = async () => { throw new Error("injection failed"); };
+  assert.equal((await app.message({ type: "RESUME" })).ok, true);
   assert.deepEqual(app.rules().map((rule) => rule.condition.tabIds), [[2]]);
   app.tabs.set(1, { url: "https://www.twitch.tv/elsewhere" });
-  assert.equal((await app.message({ type: "SUSPEND", twitchLogin: "creator" })).ok, false);
+  assert.match((await app.message({ type: "SUSPEND", twitchLogin: "creator" })).error, /geändert/);
 });
 test("tab reload clears suspension even on the same channel", async () => {
   const app = await worker();
   await app.message({ type: "SUSPEND", twitchLogin: "creator" });
+  assert.equal(app.rules().length, 1);
   app.listeners.updated(1, { status: "loading" });
-  await app.message({ type: "RESUME" }); // queued behind the navigation cleanup
+  await settle();
   assert.equal(app.rules().length, 0);
 });
 
@@ -107,14 +156,24 @@ test("automatic suspension requires opt-in and respects per-tab Twitch overrides
   assert.equal(app.rules().length, 0);
   assert.equal((await app.message(automatic)).result.state, "cancelled");
   assert.equal((await app.message({ ...automatic, twitchLogin: "second" }, 2)).result.state, "suspended");
+  app.tabs.set(1, app.tabs.get(2));
+  assert.equal((await app.message({ ...automatic, twitchLogin: "second" })).result.state, "suspended");
+  await app.message({ type: "RESUME", twitchLogin: "second", keepTwitch: true });
+  app.tabs.set(1, { url: "https://www.twitch.tv/creator" });
+  assert.equal((await app.message({ type: "LOOKUP", twitchLogin: "creator" })).result.autoSwitchSuppressed, true);
+  assert.equal((await app.message(automatic)).result.state, "cancelled", "other channels in this tab retain their overrides");
+  app.tabs.set(2, app.tabs.get(1));
+  assert.equal((await app.message(automatic, 2)).result.state, "suspended", "the other tab remains independent");
   app.local.autoSwitchRevision = "second";
   assert.equal((await app.message(automatic)).result.state, "suspended");
   app.local.autoSwitchToYouTube = false;
   await app.message({ type: "RESUME" });
   assert.equal((await app.message(automatic)).result.state, "cancelled");
   assert.equal((await app.message({ ...automatic, automatic: false })).result.state, "suspended", "manual playback still works");
-  app.listeners.removed(1);
+  const returning = app.message({ type: "RESUME", twitchLogin: "creator", keepTwitch: true });
+  await Promise.all([returning, app.listeners.removed(1)]);
   assert.equal(app.session["twitchOverride:1"], undefined);
+  assert.deepEqual(app.rules().map((rule) => rule.condition.tabIds), [[2]]);
 });
 
 test("opening a configured channel prewarms the lookup before the page asks", async () => {

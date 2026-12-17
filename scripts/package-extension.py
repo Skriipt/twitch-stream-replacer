@@ -8,7 +8,7 @@ import zipfile
 
 root = Path(__file__).resolve().parent.parent
 subprocess.run(["node", "scripts/version.mjs", "check"], cwd=root, check=True)
-version = json.loads((root / "extension/manifest.json").read_text())["version"]
+version = json.loads((root / "extension/manifest.json").read_text(encoding="utf-8"))["version"]
 paths = subprocess.check_output(
     ["git", "ls-files", "-z", "--", "extension/"], cwd=root
 ).decode().rstrip("\0").split("\0")
